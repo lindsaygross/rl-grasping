@@ -1,76 +1,76 @@
 """
 Evaluate a trained grasping policy.
 
-Loads the best model (or a specified model) and runs N episodes,
-printing success rate and average reward. Optionally renders in GUI.
-Results are saved to results.txt.
+    python evaluate.py                                  # 100 held-out cubes
+    python evaluate.py --render --episodes 5            # watch it
+    python evaluate.py --jitter 0.02                    # random 2 cm error, new every step
+    python evaluate.py --offset 0.03                    # constant 3 cm error, like a camera out of line
+    python evaluate.py --model checkpoints/step_0020480.zip
 """
 
 import argparse
+import time
+
 import numpy as np
 from stable_baselines3 import PPO
+
 from env import KukaGraspEnv
 
+HELD_OUT_SEED = 50_000  # training and its evals use seeds near 0 and 1000
 
-def evaluate(model_path, n_episodes=20, render=False):
-    render_mode = "human" if render else "headless"
-    env = KukaGraspEnv(render_mode=render_mode)
 
-    model = PPO.load(model_path)
+def run_episode(env, model, jitter=0.0, offset=0.0, seed=None, options=None, delay=0.0):
+    """Play one episode. Returns (success, total reward, steps).
 
-    rewards = []
-    successes = []
+    Both kinds of sensor error apply to the cube position the policy sees, in metres.
+    jitter: standard deviation of a fresh Gaussian error at every step.
+    offset: length of a horizontal error that keeps one random direction all episode.
+    """
+    obs, _ = env.reset(seed=seed, options=options)
+    rng = np.random.default_rng(seed)
+    angle = rng.uniform(0, 2 * np.pi)
+    shift = offset * np.array([np.cos(angle), np.sin(angle), 0.0])
+    total, done = 0.0, False
+    while not done:
+        seen = obs.copy()
+        seen[11:14] += shift + rng.normal(0.0, jitter, 3)
+        action, _ = model.predict(seen, deterministic=True)
+        obs, reward, terminated, truncated, info = env.step(action)
+        total += reward
+        done = terminated or truncated
+        if delay:
+            time.sleep(delay)
+    return info["is_success"], total, env.step_count
 
-    for ep in range(n_episodes):
-        obs, _ = env.reset()
-        total_reward = 0.0
-        done = False
 
-        while not done:
-            action, _ = model.predict(obs, deterministic=True)
-            obs, reward, terminated, truncated, info = env.step(action)
-            total_reward += reward
-            done = terminated or truncated
-
-        success = info.get("is_success", False)
-        successes.append(success)
-        rewards.append(total_reward)
-        status = "GRASPED" if success else "failed"
-        print(f"Episode {ep + 1:3d}: reward={total_reward:8.2f}  [{status}]")
-
+def evaluate(model_path, n_episodes=100, jitter=0.0, offset=0.0, render=False):
+    env = KukaGraspEnv(render_mode="human" if render else "headless")
+    model = PPO.load(model_path, device="cpu")
+    runs = [run_episode(env, model, jitter, offset, HELD_OUT_SEED + i,
+                        delay=1 / 24 if render else 0)
+            for i in range(n_episodes)]
     env.close()
-
-    avg_reward = np.mean(rewards)
-    success_rate = np.mean(successes) * 100
-
-    print("\n" + "=" * 40)
-    print(f"Episodes:     {n_episodes}")
-    print(f"Avg reward:   {avg_reward:.2f}")
-    print(f"Success rate: {success_rate:.1f}%")
-    print("=" * 40)
-
-    # Save results
-    with open("results.txt", "w") as f:
-        f.write("Kuka Grasping Evaluation Results\n")
-        f.write("=" * 40 + "\n")
-        f.write(f"Model: {model_path}\n")
-        f.write(f"Episodes: {n_episodes}\n")
-        f.write(f"Average reward: {avg_reward:.2f}\n")
-        f.write(f"Success rate: {success_rate:.1f}%\n")
-        f.write(f"Min reward: {np.min(rewards):.2f}\n")
-        f.write(f"Max reward: {np.max(rewards):.2f}\n")
-        f.write(f"Std reward: {np.std(rewards):.2f}\n")
-    print("Results saved to results.txt")
+    success, reward, steps = (np.array(c, dtype=float) for c in zip(*runs))
+    return {
+        "episodes": n_episodes,
+        "success_rate": success.mean(),
+        "mean_reward": reward.mean(),
+        "mean_steps": steps.mean(),
+    }
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Evaluate trained grasping policy")
-    parser.add_argument("--model", default="best_model/best_model.zip",
-                        help="Path to model file (default: best_model/best_model.zip)")
-    parser.add_argument("--episodes", type=int, default=20,
-                        help="Number of evaluation episodes (default: 20)")
-    parser.add_argument("--render", action="store_true",
-                        help="Render in GUI mode")
+    parser = argparse.ArgumentParser(description="Evaluate a trained grasping policy")
+    parser.add_argument("--model", default="best_model/best_model.zip")
+    parser.add_argument("--episodes", type=int, default=100)
+    parser.add_argument("--jitter", type=float, default=0.0, help="metres, see above")
+    parser.add_argument("--offset", type=float, default=0.0, help="metres, see above")
+    parser.add_argument("--render", action="store_true")
     args = parser.parse_args()
 
-    evaluate(args.model, args.episodes, args.render)
+    r = evaluate(args.model, args.episodes, args.jitter, args.offset, args.render)
+    print(f"Model:        {args.model}")
+    print(f"Episodes:     {r['episodes']}")
+    print(f"Success rate: {r['success_rate']:.1%}")
+    print(f"Mean reward:  {r['mean_reward']:.2f}")
+    print(f"Mean steps:   {r['mean_steps']:.1f}")

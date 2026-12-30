@@ -1,9 +1,17 @@
 """
-Custom Gymnasium environment for Kuka IIWA robotic grasping in PyBullet.
+Gymnasium environment for Kuka IIWA grasping in PyBullet.
 
-Action space: 3D delta end-effector position (dx, dy, dz).
-Gripper uses heuristic auto-grasp: closes when EE is near the target object.
-Observation: joint positions (7) + EE position (3) + gripper state (1) + object position (3) = 14D.
+Action (3):       delta position of the grasp point (dx, dy, dz), up to 5 cm per step.
+Observation (14): joint positions (7) + grasp point (3) + gripper closed (1) + cube position (3).
+
+The "grasp point" is the spot between the fingertips, about 26 cm past the last
+arm link. Distances are measured from there, not from the wrist: the wrist can
+never get within a few centimetres of a cube on the table, because the gripper
+hits the table first.
+
+The gripper closes on its own when the grasp point reaches the cube, and a fixed
+constraint then holds the cube. The policy learns to reach and lift. It does not
+learn when or how hard to squeeze.
 """
 
 import gymnasium as gym
@@ -14,297 +22,228 @@ from gymnasium import spaces
 
 
 class KukaGraspEnv(gym.Env):
-    metadata = {"render_modes": ["human", "headless"], "render_fps": 60}
+    metadata = {"render_modes": ["human", "headless"], "render_fps": 24}
 
-    def __init__(self, render_mode="headless", max_steps=200):
+    ARM_JOINTS = list(range(7))
+    EE_LINK = 6
+    # Grasp point in the frame of the last arm link
+    GRASP_OFFSET = [0.0, 0.0215, 0.265]
+    # Gripper pointing straight down
+    DOWN = p.getQuaternionFromEuler([0, -np.pi, 0])
+    # Arm pose with the grasp point at HOME
+    HOME = np.array([0.64, 0.0, 0.3])
+    # Finger joints and their targets when open / closed on a 4 cm cube
+    GRIPPER_JOINTS = [7, 8, 10, 11, 13]
+    FINGERS_OPEN = [0.0, -0.3, 0.0, 0.3, 0.0]
+    FINGERS_CLOSED = [0.0, -0.1, 0.0, 0.1, 0.0]
+
+    CUBE_HALF = 0.02
+    # Cubes spawn in a 20 x 20 cm patch. Closer than x = 0.5 m the elbow hits its
+    # 120 degree limit before the fingers get down to the table.
+    SPAWN_LOW = np.array([0.54, -0.1])
+    SPAWN_HIGH = np.array([0.74, 0.1])
+    # The grasp point is kept inside this box, so the arm cannot drive into the table
+    WORKSPACE_LOW = np.array([0.3, -0.45, 0.015])
+    WORKSPACE_HIGH = np.array([0.85, 0.45, 0.45])
+
+    def __init__(self, render_mode="headless", max_steps=100):
         super().__init__()
         self.render_mode = render_mode
         self.max_steps = max_steps
         self.step_count = 0
 
-        # Action: delta EE position (dx, dy, dz), scaled by 0.05 per step
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
+        self.observation_space = spaces.Box(-5.0, 5.0, shape=(14,), dtype=np.float32)
 
-        # Observation: joint_pos(7) + ee_pos(3) + gripper_state(1) + obj_pos(3) = 14
-        obs_low = -np.ones(14, dtype=np.float32) * 5.0
-        obs_high = np.ones(14, dtype=np.float32) * 5.0
-        self.observation_space = spaces.Box(low=obs_low, high=obs_high, dtype=np.float32)
+        self.grasp_distance = 0.025  # grasp point to cube centre
+        self.lift_height = 0.2  # cube centre must rise above this
+        self.ee_action_scale = 0.05
 
-        # Grasp parameters
-        self.grasp_distance = 0.05  # distance threshold to trigger auto-grasp
-        self.lift_height = 0.2  # object must be above this z to count as grasped
-        self.ee_action_scale = 0.05  # max EE movement per step
-
-        # PyBullet state
-        self.physics_client = None
-        self.kuka_id = None
-        self.object_id = None
-        self.table_id = None
         self.gripper_closed = False
         self.grasp_constraint = None
-
-        # Kuka joint indices for the arm (not gripper)
-        self.arm_joint_indices = list(range(7))
-        # End-effector link index (tip of the arm before gripper)
-        self.ee_link_index = 6
-        # Gripper finger joint indices in kuka_with_gripper2.sdf
-        # Joints 7-13 are gripper-related; 8 and 11 are the main finger joints
-        self.finger_joint_indices = [8, 11]
-
         self._connect_physics()
+        self._build_scene()
+
+    # ---------- setup ----------
 
     def _connect_physics(self):
-        if self.physics_client is not None:
-            try:
-                p.disconnect(self.physics_client)
-            except p.error:
-                pass
+        gui = self.render_mode == "human"
+        self.pc = p.connect(p.GUI if gui else p.DIRECT)
+        if gui:
+            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0, physicsClientId=self.pc)
+            p.resetDebugVisualizerCamera(1.2, 50, -30, [0.5, 0, 0.2],
+                                         physicsClientId=self.pc)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.pc)
 
-        if self.render_mode == "human":
-            self.physics_client = p.connect(p.GUI)
-            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0, physicsClientId=self.physics_client)
-        else:
-            self.physics_client = p.connect(p.DIRECT)
-
-        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.physics_client)
-
-    def reset(self, seed=None, options=None):
-        super().reset(seed=seed)
-        pc = self.physics_client
-
-        p.resetSimulation(physicsClientId=pc)
+    def _build_scene(self):
+        pc = self.pc
         p.setGravity(0, 0, -9.81, physicsClientId=pc)
         p.setTimeStep(1.0 / 240.0, physicsClientId=pc)
 
-        # Load ground plane and table
-        p.loadURDF("plane.urdf", physicsClientId=pc)
-        self.table_id = p.loadURDF(
-            "table/table.urdf",
-            basePosition=[0.5, 0.0, -0.63],
-            baseOrientation=p.getQuaternionFromEuler([0, 0, 0]),
-            useFixedBase=True,
-            physicsClientId=pc,
-        )
+        p.loadURDF("plane.urdf", basePosition=[0, 0, -0.63], physicsClientId=pc)
+        # Table top sits at z = 0
+        self.table_id = p.loadURDF("table/table.urdf", basePosition=[0.5, 0.0, -0.626],
+                                   useFixedBase=True, physicsClientId=pc)
+        self.kuka_id = p.loadSDF("kuka_iiwa/kuka_with_gripper2.sdf",
+                                 physicsClientId=pc)[0]
+        p.resetBasePositionAndOrientation(self.kuka_id, [0, 0, 0], [0, 0, 0, 1],
+                                          physicsClientId=pc)
 
-        # Load Kuka arm with gripper
-        self.kuka_id = p.loadSDF(
-            "kuka_iiwa/kuka_with_gripper2.sdf", physicsClientId=pc
-        )[0]
-        p.resetBasePositionAndOrientation(
-            self.kuka_id, [0, 0, 0], p.getQuaternionFromEuler([0, 0, 0]),
-            physicsClientId=pc,
-        )
-
-        # Set arm to a reasonable starting pose (slightly raised)
-        start_joint_positions = [0.0, 0.4, 0.0, -1.2, 0.0, 0.8, 0.0]
-        for i, pos in zip(self.arm_joint_indices, start_joint_positions):
-            p.resetJointState(self.kuka_id, i, pos, physicsClientId=pc)
-
-        # Open gripper
-        for j in self.finger_joint_indices:
-            p.resetJointState(self.kuka_id, j, 0.0, physicsClientId=pc)
-
-        # Spawn target object at random position on the table
-        # Table surface is roughly at z=0.0, object region ~20x20cm in front of robot
-        obj_x = self.np_random.uniform(0.4, 0.6)
-        obj_y = self.np_random.uniform(-0.1, 0.1)
-        obj_z = 0.05  # slightly above table surface
-
-        col_id = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.02, 0.02, 0.02],
-                                        physicsClientId=pc)
-        vis_id = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.02, 0.02, 0.02],
-                                     rgbaColor=[1, 0, 0, 1], physicsClientId=pc)
+        half = [self.CUBE_HALF] * 3
         self.object_id = p.createMultiBody(
             baseMass=0.1,
-            baseCollisionShapeIndex=col_id,
-            baseVisualShapeIndex=vis_id,
-            basePosition=[obj_x, obj_y, obj_z],
+            baseCollisionShapeIndex=p.createCollisionShape(
+                p.GEOM_BOX, halfExtents=half, physicsClientId=pc),
+            baseVisualShapeIndex=p.createVisualShape(
+                p.GEOM_BOX, halfExtents=half, rgbaColor=[1, 0, 0, 1], physicsClientId=pc),
+            basePosition=[0.5, 0, self.CUBE_HALF],
             physicsClientId=pc,
         )
-        # Increase friction so the object doesn't slide too easily
-        p.changeDynamics(self.object_id, -1, lateralFriction=1.5,
-                         spinningFriction=0.5, physicsClientId=pc)
+        p.changeDynamics(self.object_id, -1, lateralFriction=1.5, spinningFriction=0.5,
+                         physicsClientId=pc)
 
-        # Reset state
-        self.gripper_closed = False
-        self.grasp_constraint = None
-        self.step_count = 0
-
-        # Let the scene settle
+        # Solve once for the home pose
+        q = [0.0, 0.1, 0.0, -1.9, 0.0, 1.1, 0.0]
         for _ in range(50):
-            p.stepSimulation(physicsClientId=pc)
+            for i in self.ARM_JOINTS:
+                p.resetJointState(self.kuka_id, i, q[i], physicsClientId=pc)
+            q = self._solve_ik(self.HOME)
+        self.home_joints = q
 
-        obs = self._get_obs()
-        return obs, {}
+    # ---------- kinematics ----------
 
-    def step(self, action):
-        pc = self.physics_client
-        action = np.clip(action, -1.0, 1.0)
-        delta = action * self.ee_action_scale
+    def _solve_ik(self, grasp_point):
+        """Arm joint angles that put the grasp point here, gripper pointing down."""
+        inv_pos, inv_orn = p.invertTransform(self.GRASP_OFFSET, [0, 0, 0, 1])
+        link_pos, link_orn = p.multiplyTransforms(
+            list(grasp_point), self.DOWN, inv_pos, inv_orn)
+        return p.calculateInverseKinematics(
+            self.kuka_id, self.EE_LINK, link_pos, targetOrientation=link_orn,
+            maxNumIterations=100, residualThreshold=1e-5, physicsClientId=self.pc)[:7]
 
-        # Get current EE position and compute target
-        ee_state = p.getLinkState(self.kuka_id, self.ee_link_index, physicsClientId=pc)
-        current_ee_pos = np.array(ee_state[0])
-        target_ee_pos = current_ee_pos + delta
+    def _grasp_point(self):
+        state = p.getLinkState(self.kuka_id, self.EE_LINK, computeForwardKinematics=True,
+                               physicsClientId=self.pc)
+        return np.array(p.multiplyTransforms(
+            state[4], state[5], self.GRASP_OFFSET, [0, 0, 0, 1])[0])
 
-        # Use IK to get joint positions for the target EE position
-        # Keep the gripper pointing downward
-        target_orn = p.getQuaternionFromEuler([0, -np.pi, 0])
-        joint_positions = p.calculateInverseKinematics(
-            self.kuka_id, self.ee_link_index, target_ee_pos.tolist(),
-            targetOrientation=target_orn,
-            maxNumIterations=100,
-            residualThreshold=1e-4,
-            physicsClientId=pc,
-        )
+    def _cube_pos(self):
+        return np.array(p.getBasePositionAndOrientation(
+            self.object_id, physicsClientId=self.pc)[0])
 
-        # Apply joint position control for the arm joints
-        for i in range(7):
-            p.setJointMotorControl2(
-                self.kuka_id, i, p.POSITION_CONTROL,
-                targetPosition=joint_positions[i],
-                force=200,
-                physicsClientId=pc,
-            )
+    # ---------- gym API ----------
 
-        # Heuristic auto-grasp: close gripper when EE is close to object
-        obj_pos = np.array(p.getBasePositionAndOrientation(
-            self.object_id, physicsClientId=pc)[0])
-        ee_to_obj = np.linalg.norm(current_ee_pos - obj_pos)
+    def reset(self, seed=None, options=None):
+        """Pass options={"cube": (x, y)} to place the cube yourself."""
+        super().reset(seed=seed)
+        pc = self.pc
 
-        if ee_to_obj < self.grasp_distance and not self.gripper_closed:
-            self._close_gripper()
-        elif ee_to_obj > self.grasp_distance * 2 and self.gripper_closed:
-            # Release if moved far away (shouldn't normally happen during a good grasp)
-            self._open_gripper()
-
-        # Step simulation multiple times for stability
-        for _ in range(10):
-            p.stepSimulation(physicsClientId=pc)
-
-        self.step_count += 1
-
-        # Compute reward
-        obs = self._get_obs()
-        reward, grasped = self._compute_reward(current_ee_pos, obj_pos)
-
-        terminated = grasped
-        truncated = self.step_count >= self.max_steps
-
-        return obs, reward, terminated, truncated, {"is_success": grasped}
-
-    def _compute_reward(self, ee_pos, obj_pos_before):
-        """
-        Reward components:
-        1. Dense: negative distance between EE and object (encourages reaching)
-        2. Proximity bonus: small reward when gripper is very close to object
-        3. Lift bonus: +10 when object is above lift threshold
-        4. Time penalty: -0.01 per step
-        """
-        pc = self.physics_client
-        obj_pos = np.array(p.getBasePositionAndOrientation(
-            self.object_id, physicsClientId=pc)[0])
-
-        ee_state = p.getLinkState(self.kuka_id, self.ee_link_index, physicsClientId=pc)
-        ee_pos_now = np.array(ee_state[0])
-
-        distance = np.linalg.norm(ee_pos_now - obj_pos)
-
-        # Dense distance reward (negative, closer = less penalty)
-        reward = -distance
-
-        # Proximity bonus: reward for being very close (within grasp range)
-        if distance < self.grasp_distance:
-            reward += 0.5
-
-        # Check if object is lifted
-        grasped = False
-        if obj_pos[2] > self.lift_height and self.gripper_closed:
-            reward += 10.0
-            grasped = True
-
-        # Time penalty
-        reward -= 0.01
-
-        return reward, grasped
-
-    def _close_gripper(self):
-        pc = self.physics_client
-        # Close finger joints
-        for j in self.finger_joint_indices:
-            p.setJointMotorControl2(
-                self.kuka_id, j, p.POSITION_CONTROL,
-                targetPosition=0.5,  # closed position
-                force=50,
-                physicsClientId=pc,
-            )
-
-        # Step a few times to let fingers close
-        for _ in range(20):
-            p.stepSimulation(physicsClientId=pc)
-
-        # Create a fixed constraint to "grasp" the object if close enough
-        # This compensates for PyBullet's imperfect friction/contact model
-        ee_state = p.getLinkState(self.kuka_id, self.ee_link_index, physicsClientId=pc)
-        obj_pos = p.getBasePositionAndOrientation(self.object_id, physicsClientId=pc)[0]
-        dist = np.linalg.norm(np.array(ee_state[0]) - np.array(obj_pos))
-
-        if dist < self.grasp_distance and self.grasp_constraint is None:
-            self.grasp_constraint = p.createConstraint(
-                self.kuka_id, self.ee_link_index,
-                self.object_id, -1,
-                jointType=p.JOINT_FIXED,
-                jointAxis=[0, 0, 0],
-                parentFramePosition=[0, 0, 0.05],
-                childFramePosition=[0, 0, 0],
-                physicsClientId=pc,
-            )
-            self.gripper_closed = True
-
-    def _open_gripper(self):
-        pc = self.physics_client
-        for j in self.finger_joint_indices:
-            p.setJointMotorControl2(
-                self.kuka_id, j, p.POSITION_CONTROL,
-                targetPosition=0.0,
-                force=50,
-                physicsClientId=pc,
-            )
         if self.grasp_constraint is not None:
             p.removeConstraint(self.grasp_constraint, physicsClientId=pc)
             self.grasp_constraint = None
         self.gripper_closed = False
+        self.step_count = 0
+
+        for i, q in zip(self.ARM_JOINTS, self.home_joints):
+            p.resetJointState(self.kuka_id, i, q, physicsClientId=pc)
+        for j, q in zip(self.GRIPPER_JOINTS, self.FINGERS_OPEN):
+            p.resetJointState(self.kuka_id, j, q, physicsClientId=pc)
+        self._drive_arm(self.home_joints)
+        self._drive_fingers(self.FINGERS_OPEN)
+
+        if options and "cube" in options:
+            x, y = options["cube"]
+        else:
+            x, y = self.np_random.uniform(self.SPAWN_LOW, self.SPAWN_HIGH)
+        p.resetBasePositionAndOrientation(
+            self.object_id, [x, y, self.CUBE_HALF + 0.001], [0, 0, 0, 1], physicsClientId=pc)
+        p.resetBaseVelocity(self.object_id, [0, 0, 0], [0, 0, 0], physicsClientId=pc)
+
+        for _ in range(20):
+            p.stepSimulation(physicsClientId=pc)
+        return self._get_obs(), {}
+
+    def step(self, action):
+        action = np.clip(action, -1.0, 1.0)
+        target = np.clip(self._grasp_point() + action * self.ee_action_scale,
+                         self.WORKSPACE_LOW, self.WORKSPACE_HIGH)
+        self._drive_arm(self._solve_ik(target))
+        for _ in range(10):
+            p.stepSimulation(physicsClientId=self.pc)
+
+        if not self.gripper_closed and self._distance() < self.grasp_distance:
+            self._close_gripper()
+
+        self.step_count += 1
+        reward, success = self._compute_reward()
+        truncated = self.step_count >= self.max_steps
+        return self._get_obs(), reward, success, truncated, {"is_success": success}
+
+    def _distance(self):
+        return float(np.linalg.norm(self._grasp_point() - self._cube_pos()))
+
+    def _compute_reward(self):
+        """
+        Every step costs (distance to cube) + (lift still to go) + 0.01, and
+        lifting the cube past lift_height pays +10 and ends the episode.
+
+        Per-step reward is never positive, so stalling next to the cube cannot
+        out-earn finishing the job.
+        """
+        cube_z = self._cube_pos()[2]
+        lift_left = max(0.0, self.lift_height - cube_z)
+        success = bool(self.gripper_closed and cube_z > self.lift_height)
+        reward = -self._distance() - lift_left - 0.01
+        if success:
+            reward += 10.0
+        return reward, success
 
     def _get_obs(self):
-        pc = self.physics_client
+        joints = [s[0] for s in p.getJointStates(
+            self.kuka_id, self.ARM_JOINTS, physicsClientId=self.pc)]
+        return np.concatenate([
+            joints, self._grasp_point(), [float(self.gripper_closed)], self._cube_pos(),
+        ]).astype(np.float32)
 
-        # Joint positions (7 arm joints)
-        joint_positions = []
-        for i in self.arm_joint_indices:
-            joint_positions.append(p.getJointState(self.kuka_id, i, physicsClientId=pc)[0])
+    # ---------- actuation ----------
 
-        # End-effector position
-        ee_state = p.getLinkState(self.kuka_id, self.ee_link_index, physicsClientId=pc)
-        ee_pos = list(ee_state[0])
+    def _drive_arm(self, joint_targets):
+        p.setJointMotorControlArray(
+            self.kuka_id, self.ARM_JOINTS, p.POSITION_CONTROL,
+            targetPositions=joint_targets, forces=[200] * 7, physicsClientId=self.pc)
 
-        # Gripper state (0=open, 1=closed)
-        gripper_state = [1.0 if self.gripper_closed else 0.0]
+    def _drive_fingers(self, targets):
+        p.setJointMotorControlArray(
+            self.kuka_id, self.GRIPPER_JOINTS, p.POSITION_CONTROL,
+            targetPositions=targets, forces=[50, 5, 5, 5, 5], physicsClientId=self.pc)
 
-        # Object position
-        obj_pos = list(p.getBasePositionAndOrientation(
-            self.object_id, physicsClientId=pc)[0])
+    def _close_gripper(self):
+        """Close the fingers and pin the cube where it is relative to the hand.
 
-        obs = np.array(joint_positions + ee_pos + gripper_state + obj_pos, dtype=np.float32)
-        return obs
+        The constraint stands in for a friction grip, which PyBullet's contact
+        model handles poorly at this scale.
+        """
+        pc = self.pc
+        self._drive_fingers(self.FINGERS_CLOSED)
+
+        # Parent frame of a constraint is the link's centre of mass
+        link = p.getLinkState(self.kuka_id, self.EE_LINK, physicsClientId=pc)
+        cube = p.getBasePositionAndOrientation(self.object_id, physicsClientId=pc)
+        rel_pos, rel_orn = p.multiplyTransforms(
+            *p.invertTransform(link[0], link[1]), cube[0], cube[1])
+        self.grasp_constraint = p.createConstraint(
+            self.kuka_id, self.EE_LINK, self.object_id, -1, p.JOINT_FIXED,
+            jointAxis=[0, 0, 0], parentFramePosition=rel_pos, childFramePosition=[0, 0, 0],
+            parentFrameOrientation=rel_orn, physicsClientId=pc)
+        self.gripper_closed = True
 
     def render(self):
-        # Rendering is handled by PyBullet GUI when render_mode="human"
-        pass
+        pass  # PyBullet's GUI draws the scene when render_mode="human"
 
     def close(self):
-        if self.physics_client is not None:
+        if self.pc is not None:
             try:
-                p.disconnect(self.physics_client)
+                p.disconnect(self.pc)
             except p.error:
                 pass
-            self.physics_client = None
+            self.pc = None
