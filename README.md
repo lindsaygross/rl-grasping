@@ -1,82 +1,84 @@
-# Robotic Grasping with Reinforcement Learning
+# Robotic grasping with reinforcement learning
 
-Train a Kuka IIWA robot arm to grasp objects using PPO in PyBullet simulation.
+A Kuka IIWA arm learns to reach a cube and lift it, trained with PPO in PyBullet.
 
-## Setup
-
-```bash
-pip install -r requirements.txt
-```
-
-Requires Python 3.10+. Runs on CPU (no GPU needed).
-
-## Train
-
-```bash
-python train.py
-```
-
-Trains a PPO agent for 300k timesteps (~30-60 min on a laptop). Progress is printed to the terminal. Best model is saved to `best_model/best_model.zip`.
-
-To monitor training live with TensorBoard:
-
-```bash
-tensorboard --logdir ./logs/tensorboard/
-```
-
-## Evaluate
-
-```bash
-python evaluate.py
-```
-
-Runs 20 episodes with the best model and prints success rate and average reward. Results are saved to `results.txt`.
-
-Options:
-- `--model PATH` — use a specific model file (default: `best_model/best_model.zip`)
-- `--episodes N` — number of eval episodes (default: 20)
-- `--render` — show PyBullet GUI visualization
-
-Example with GUI rendering:
-
-```bash
-python evaluate.py --render --episodes 5
-```
-
-## Plot Training Curves
-
-```bash
-python plot_results.py
-```
-
-Plots episode reward and length over training from Monitor CSV logs. Saves `training_curve.png`.
-
-## Project Structure
-
-```
-rl-grasping/
-├── env.py                  # Custom PyBullet Gymnasium environment
-├── train.py                # PPO training with SB3
-├── evaluate.py             # Evaluation and demo
-├── plot_results.py         # Plot training curves
-├── sim2real_discussion.md  # Sim-to-real transfer discussion
-├── requirements.txt        # Dependencies
-└── README.md               # This file
-```
-
-## Design Decisions
-
-- **Action space**: 3D delta end-effector position (dx, dy, dz) using inverse kinematics. Simpler than joint-space control and faster to learn.
-- **Gripper**: Heuristic auto-grasp that closes when the end-effector is within 5cm of the object. A fixed constraint holds the object during the grasp to compensate for PyBullet's limited contact model.
-- **Observations**: Joint positions (7) + EE position (3) + gripper state (1) + object position (3) = 14D.
-- **Reward**: Dense (negative distance) + proximity bonus + lift bonus (+10) + time penalty (-0.01).
+**[Try it in your browser](https://lindsaygross.me/rl-grasping/)**: put the cube anywhere, rewind the training, knock the camera out of line, or drive the arm yourself.
 
 ## Results
 
-*Run `python train.py` then `python evaluate.py` to fill in.*
+Measured in PyBullet on 100 cubes the policy never trained on:
 
-| Metric | Value |
-|--------|-------|
-| Training timesteps | 300k |
-| Avg eval reward | — |
-| Grasp success rate | — |
+| Training steps | Lifted |
+|---:|---:|
+| 0 | 0% |
+| 20k | 0% |
+| 41k | 32% |
+| 61k | 48% |
+| 72k | 83% |
+| 82k | 92% |
+| 90k | 100% |
+| 400k | 100%, in about 15 steps each |
+
+The finished policy with a constant error in where it thinks the cube is:
+
+| Camera offset | Lifted |
+|---:|---:|
+| 0 to 2 cm | 100% |
+| 3 cm | 23% |
+| 4 cm or more | 0% |
+
+These are from one training run (seed 0).
+
+## What was wrong with the first version
+
+It could not learn, for two reasons:
+
+1. **The hand was measured at the wrist.** The fingertips are about 26 cm further on, and a grasp only triggered within 5 cm of the cube, so the gripper hit the table first. A scripted controller that knew the cube's position scored 0 of 30. Distances are now measured from the point between the fingertips.
+2. **Stalling paid better than finishing.** Hovering near the cube earned +0.5 per step against a one-time +10 for lifting. Per-step reward is now never positive.
+
+The spawn area also moved 14 cm outward, because the elbow's 120° limit keeps the fingers off the table closer in. `test_env.py` checks that a scripted controller solves every episode and that finishing beats stalling.
+
+## Run it
+
+Python 3.10+, no GPU needed.
+
+```bash
+pip install -r requirements.txt
+python evaluate.py                    # trained model is included
+python evaluate.py --render --episodes 5
+python evaluate.py --offset 0.03      # camera 3 cm out of line
+python train.py                       # 400k steps, about 10 minutes on 4 cores
+python plot_results.py                # training curve
+pytest                                # is the task solvable?
+```
+
+## How it works
+
+- **Action**: move the grasp point by up to 5 cm in x, y and z. Inverse kinematics turns that into joint angles, gripper pointing down.
+- **Observation**: 7 joint angles, grasp point, gripper state, cube position (14 numbers).
+- **Reward**: each step costs the distance to the cube plus the height still to lift. Lifting it past 20 cm pays +10 and ends the episode.
+- **Gripper**: closes by itself within 2.5 cm of the cube, and a fixed constraint holds the cube from then on. The policy does not learn grip force.
+
+[sim2real_discussion.md](sim2real_discussion.md) covers what it would take on a real arm.
+
+## The browser demo
+
+`docs/` is a static site with no build step. It runs the trained networks in JavaScript against `docs/sim.js`, a copy of the environment that computes joint motion and only approximates contact. `web_test.mjs` compares it with PyBullet: the hand stays within 7 mm while reaching, and outcomes match on 138 of 143 spots across the table.
+
+```bash
+python export_web.py                  # after retraining: weights, geometry, measurements
+node web_test.mjs                     # browser simulator against PyBullet
+python -m http.server -d docs         # open http://localhost:8000
+```
+
+## Files
+
+| | |
+|---|---|
+| `env.py` | PyBullet environment |
+| `train.py`, `evaluate.py`, `plot_results.py` | training, evaluation, training curve |
+| `test_env.py` | sanity checks on the task |
+| `export_web.py`, `web_test.mjs` | export for the demo, and its accuracy check |
+| `docs/` | the demo |
+
+Arm meshes are BSD licensed, see `docs/meshes/LICENSE.txt`. three.js is MIT.

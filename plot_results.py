@@ -52,7 +52,10 @@ def load_monitor_csv(log_dir):
                 all_lengths.append(int(float(parts[1])))
                 all_times.append(float(parts[2]))
 
-    return np.array(all_rewards), np.array(all_lengths), np.array(all_times)
+    # Parallel environments write one file each: merge them by finish time
+    order = np.argsort(all_times)
+    return (np.array(all_rewards)[order], np.array(all_lengths)[order],
+            np.array(all_times)[order])
 
 
 def smooth(values, window=20):

@@ -205,3 +205,9 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Training output (best_model/ is committed)
+logs/
+checkpoints/
+final_model.zip
+node_modules/

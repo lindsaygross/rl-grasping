@@ -84,7 +84,7 @@ Beyond domain randomization, several techniques have been proposed to close the 
 If we took our PPO policy trained in PyBullet and deployed it on a physical Kuka IIWA with a gripper, several things would immediately fail:
 
 ### Observation mismatch
-Our policy observes the object's exact 3D position from the simulator state. On a real robot, we would need a perception pipeline (e.g., an RGB-D camera with object detection) to estimate this, introducing latency and noise. The policy has never seen noisy observations and would likely behave erratically.
+Our policy observes the object's exact 3D position from the simulator state. On a real robot, we would need a perception pipeline (e.g., an RGB-D camera with object detection) to estimate this, introducing latency and noise. We measured how much error it can take. Random jitter of 2 cm per step costs nothing, because the policy looks again at every step and the errors average out. A constant offset is what breaks it: 2 cm is fine, 3 cm drops success to 23%, and 4 cm to zero. Calibration matters more than sensor noise here. You can try this in the [browser demo](https://lindsaygross.me/rl-grasping/).
 
 ### Gripper auto-grasp heuristic
 We use a distance-based heuristic to trigger grasping and a fixed constraint to hold the object. This is not physically meaningful. A real gripper would need to actually close fingers with appropriate force, and the grasp success would depend on the approach angle, finger placement, and friction — none of which our policy has learned to control.
