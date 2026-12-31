@@ -425,11 +425,11 @@ async function buildView(robot) {
     world.add(line);
   };
 
-  const place = (tag, x, y, z) => {
+  const place = (tag, x, y, z, dx = 0, dy = 0) => {
     const v = world.localToWorld(new THREE.Vector3(x, y, z)).project(camera);
     const w = stage.clientWidth;
-    const px = Math.min(w - tag.offsetWidth - 8, Math.max(8, ((v.x + 1) / 2) * w));
-    tag.style.transform = `translate(${px}px, ${((1 - v.y) / 2) * stage.clientHeight}px)`;
+    const px = Math.min(w - tag.offsetWidth - 8, Math.max(8, ((v.x + 1) / 2) * w + dx));
+    tag.style.transform = `translate(${px}px, ${((1 - v.y) / 2) * stage.clientHeight + dy}px)`;
   };
 
   function resize() {
@@ -473,6 +473,7 @@ async function buildView(robot) {
       ghostShift = shift;
       ghost.visible = !!shift;
       $("ghost-tag").hidden = !shift;
+      $("zone-tag").hidden = !!shift; // the two labels would overlap
     },
     newTrail,
     extendTrail(point) {
@@ -499,7 +500,7 @@ async function buildView(robot) {
       controls.update();
       renderer.render(scene, camera);
       place($("zone-tag"), x1 + 0.012, y1, 0);
-      if (ghostShift) place($("ghost-tag"), ghost.position.x - 0.04, ghost.position.y + 0.1, ghost.position.z + 0.02);
+      if (ghostShift) place($("ghost-tag"), ghost.position.x, ghost.position.y, 0, 24, 8);
     },
   };
 }
